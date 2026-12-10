@@ -3,7 +3,6 @@ import { createRoot } from 'react-dom/client';
 import { App } from '../panel/App';
 import panelCss from '../styles/panel.css?inline';
 import reactFlowCss from '@xyflow/react/dist/style.css?inline';
-import { watchUrl } from './observers';
 import type { Platform } from '../platforms/types';
 
 const HOST_ID = 'conversation-graph-for-claude-host';
@@ -72,8 +71,4 @@ export function mount(platform: Platform): void {
       <App platform={platform} />
     </StrictMode>,
   );
-
-  watchUrl(() => {
-    /* App handles its own re-fetch when open; reserved for future cross-conversation hooks */
-  });
 }

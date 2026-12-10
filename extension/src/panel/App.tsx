@@ -61,7 +61,7 @@ function draftRealized(tree: DisplayTree, d: Draft): boolean {
 type Status =
   | { kind: 'idle' }
   | { kind: 'loading' }
-  | { kind: 'ready'; tree: DisplayTree; convId: string }
+  | { kind: 'ready'; tree: DisplayTree; convId: string; hasBranches: boolean }
   | { kind: 'no-conversation' }
   | { kind: 'error'; message: string };
 
@@ -138,7 +138,7 @@ export function App({ platform }: { platform: Platform }) {
   // selection server-side (ChatGPT), this overrides the re-fetched active path so
   // the highlight follows the jump. Null = use the server's leaf (the default).
   const selectedLeafRef = useRef<string | null>(null);
-  const reqRef = useRef(0);
+  const pendingLoadRef = useRef<{ convId: string } | null>(null);
   const cascadeRef = useRef(0);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
   // Read full-screen synchronously inside callbacks without re-creating them.
@@ -334,10 +334,13 @@ export function App({ platform }: { platform: Platform }) {
   const load = useCallback(async () => {
     const convId = platform.parseConversationId();
     if (!convId) {
+      pendingLoadRef.current = null;
       setStatus({ kind: 'no-conversation' });
       return;
     }
-    const req = ++reqRef.current;
+    const request = { convId };
+    pendingLoadRef.current = request;
+    const isCurrent = () => pendingLoadRef.current === request && platform.parseConversationId() === convId;
     // Keep the cached tree on screen during a same-chat refresh (avoids
     // flicker), but force a loading state when the cached tree belongs to a
     // different conversation — otherwise we'd briefly show the previous
@@ -345,7 +348,7 @@ export function App({ platform }: { platform: Platform }) {
     setStatus((s) => (s.kind === 'ready' && s.convId === convId ? s : { kind: 'loading' }));
     try {
       const conv = await platform.fetchConversation(convId);
-      if (req !== reqRef.current) return;
+      if (!isCurrent()) return;
       // On platforms that don't persist branch selection server-side (ChatGPT),
       // the branch shown in the chat is the truth — read the active leaf from the
       // DOM and prefer it (Claude's fetched leaf already reflects its switch, so it
@@ -357,8 +360,9 @@ export function App({ platform }: { platform: Platform }) {
         if (leaf) conv.current_leaf_message_uuid = leaf;
       }
       const tree = buildDisplayTree(buildTree(conv));
+      const hasBranches = tree.orderedNodes.some((node) => node.branchKind !== null);
       setConvModel(conv.model ?? null);
-      setStatus({ kind: 'ready', tree, convId });
+      setStatus({ kind: 'ready', tree, convId, hasBranches });
       // If an open draft's real message has now landed in the tree, drop the
       // placeholder so the two never show side by side (the "duplicate on
       // refresh"). Batched with setStatus → single render, no overlap frame.
@@ -374,7 +378,7 @@ export function App({ platform }: { platform: Platform }) {
         setDraft(null);
       }
     } catch (e) {
-      if (req !== reqRef.current) return;
+      if (!isCurrent()) return;
       const msg = e instanceof PlatformApiError
         ? e.status === 403 || e.status === 401
           ? `Not authenticated to ${platform.siteName}. Reload the tab and sign in.`
@@ -383,37 +387,41 @@ export function App({ platform }: { platform: Platform }) {
           ? e.message
           : 'Unknown error loading conversation';
       setStatus({ kind: 'error', message: msg });
+    } finally {
+      if (pendingLoadRef.current === request) pendingLoadRef.current = null;
     }
   }, [platform]);
 
+  // Load once per conversation route so the pill can signal branches before
+  // the panel opens. Ignore URL changes within the same conversation.
+  useEffect(() => {
+    let convId = platform.parseConversationId();
+    if (pendingLoadRef.current?.convId !== convId) void load();
+    return watchUrl(() => {
+      const nextConvId = platform.parseConversationId();
+      if (nextConvId === convId) return;
+      convId = nextConvId;
+      setOpen(false);
+      selectedLeafRef.current = null;
+      void load();
+    });
+  }, [load, platform]);
+
   useEffect(() => {
     if (!open) return;
-    // Capture the conv we opened against — switching to a different chat closes
-    // the panel (Option 1 by user request). Query-string-only changes on the
-    // same conv are ignored.
-    const initialConvId = platform.parseConversationId();
-    void load();
-    const unwatchUrl = watchUrl(() => {
-      const cur = platform.parseConversationId();
-      if (cur !== initialConvId) {
-        setOpen(false);
-      }
-    });
+    // Reuse a pending route load when the panel opens before it finishes.
+    if (pendingLoadRef.current?.convId !== platform.parseConversationId()) void load();
     // Same-chat updates (new message, edit) still refresh the graph — cheap and
     // keeps the tree in sync while you're working in one conversation. But PAUSE
     // while a draft is open: a completion lands the new message in the native chat
     // mid-stream, which would otherwise refetch and surface the real node next to
     // our still-showing draft placeholder (a visible duplicate). We refetch once
     // ourselves when the draft completes.
-    const unwatchConv = watchConversation(() => {
+    return watchConversation(() => {
       if (draftRef.current) return;
       void load();
     }, 800);
-    return () => {
-      unwatchUrl();
-      unwatchConv();
-    };
-  }, [open, load]);
+  }, [open, load, platform]);
 
   // A platform may resolve media URLs asynchronously after the first load
   // (ChatGPT fetches image URLs lazily to avoid rate-limiting). When it signals
@@ -859,6 +867,8 @@ export function App({ platform }: { platform: Platform }) {
         ['--cg-toggle-vis' as never]: anchor.visible ? 'visible' : 'hidden',
       }
     : { ['--cg-toggle-vis' as never]: 'hidden' };
+  const hasBranches = status.kind === 'ready' && status.hasBranches
+    && status.convId === platform.parseConversationId();
 
   return (
     <PlatformUIProvider value={platformUI}>
@@ -866,11 +876,13 @@ export function App({ platform }: { platform: Platform }) {
         ref={toggleRef}
         className="cg-toggle"
         data-on={open ? 'true' : 'false'}
+        data-has-branches={hasBranches}
         data-hidden={open || pillHidden ? 'true' : 'false'}
         onClick={() => setOpen((v) => !v)}
         title="Open graph mode (⌘⇧G)"
         style={toggleStyle}
         aria-hidden={open || pillHidden}
+        aria-description={hasBranches ? 'This conversation has branches' : undefined}
       >
         <span className="cg-dot" />
         Convograph
